@@ -7,6 +7,7 @@ import '../models/person.dart';
 import '../providers/prayer_provider.dart';
 import '../widgets/star_widget.dart';
 import 'manage_list_screen.dart';
+import 'settings_screen.dart';
 
 class SkyScreen extends StatefulWidget {
   const SkyScreen({super.key});
@@ -428,7 +429,7 @@ class _StarfieldPainter extends CustomPainter {
   static final List<double> _sizes = _generateSizes();
 
   static List<Offset> _generatePositions() {
-    final rng = Object.hash(42,200); // deterministic seed
+    final rng = Object.hash(42, 200); // deterministic seed
     final r = _SeededRandom(rng);
     return List.generate(
         120, (_) => Offset(r.nextDouble(), r.nextDouble()));
@@ -545,6 +546,67 @@ class _IconBtn extends StatelessWidget {
           child: Icon(icon,
               color: Colors.white.withOpacity(0.75), size: 18),
         ),
+      ),
+    );
+  }
+}
+
+// ─── Fajr Time Pill ──────────────────────────────────────────────────────────
+// Compact widget shown inside the HUD when a Fajr time has been fetched.
+
+class _FajrTimePill extends StatelessWidget {
+  final String fajrTime;
+  final bool isLoading;
+
+  const _FajrTimePill({
+    required this.fajrTime,
+    required this.isLoading,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        color: const Color(0xFF0A1628),
+        border: Border.all(
+          color: const Color(0xFFFFD700).withOpacity(0.25),
+        ),
+      ),
+      child: Row(
+        children: [
+          const Text('🌙', style: TextStyle(fontSize: 14)),
+          const SizedBox(width: 8),
+          Text(
+            'Fajr alarm',
+            style: GoogleFonts.amiri(
+              color: Colors.white.withOpacity(0.5),
+              fontSize: 12,
+            ),
+          ),
+          const Spacer(),
+          if (isLoading)
+            const SizedBox(
+              width: 14,
+              height: 14,
+              child: CircularProgressIndicator(
+                strokeWidth: 1.5,
+                color: Color(0xFFFFD700),
+              ),
+            )
+          else
+            Text(
+              fajrTime,
+              style: GoogleFonts.amiri(
+                color: const Color(0xFFFFD700),
+                fontSize: 14,
+                fontWeight: FontWeight.bold,
+                letterSpacing: 1,
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -706,6 +768,16 @@ class _HUD extends StatelessWidget {
 
               const SizedBox(height: 14),
 
+              // ── Fajr time chip (compact, shown when available) ────────
+              if (provider.fajrTimeString != null)
+                _FajrTimePill(
+                  fajrTime: provider.fajrTimeString!,
+                  isLoading: provider.isLoadingFajr,
+                ),
+
+              if (provider.fajrTimeString != null)
+                const SizedBox(height: 10),
+
               // ── Stat chips ────────────────────────────────────────────
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceAround,
@@ -759,9 +831,14 @@ class _HUD extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 10),
-                  // Settings icon button — opens the date picker directly.
+                  // Settings icon button — opens the full Settings screen.
                   GestureDetector(
-                    onTap: () => _pickTargetDate(ctx, provider),
+                    onTap: () => Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (_) => const SettingsScreen(),
+                      ),
+                    ),
                     child: Container(
                       height: 44,
                       width: 44,

@@ -8,30 +8,36 @@ import 'package:provider/provider.dart';
 import 'models/person.dart';
 import 'providers/prayer_provider.dart';
 import 'screens/sky_screen.dart';
+import 'services/notification_service.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
-  // Force portrait orientation for the immersive starfield experience
-  await SystemChrome.setPreferredOrientations([
-    DeviceOrientation.portraitUp,
-  ]);
-
-  // Transparent status bar to bleed the night sky to the top
+  // ── Orientation & status bar ──────────────────────────────────────────────
+  await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
   SystemChrome.setSystemUIOverlayStyle(
     const SystemUiOverlayStyle(
-      statusBarColor: Colors.transparent,
-      statusBarBrightness: Brightness.dark,
-      statusBarIconBrightness: Brightness.light,
+      statusBarColor:           Colors.transparent,
+      statusBarBrightness:      Brightness.dark,
+      statusBarIconBrightness:  Brightness.light,
     ),
   );
 
-  // ── Hive initialisation ──────────────────────────────────────────────────
+  // ── Hive ──────────────────────────────────────────────────────────────────
   await Hive.initFlutter();
   Hive.registerAdapter(PersonAdapter());
   await Hive.openBox<Person>('people');
-  // Generic settings box — stores simple key/value pairs (strings, ints…).
   await Hive.openBox<String>('settings');
+
+  // ── Notification service ──────────────────────────────────────────────────
+  // Must be initialised before the provider so the timezone database is ready
+  // when the provider's init() auto-schedules Fajr on first launch.
+  await NotificationService.instance.init();
+
+  // Request notification permission on first run.
+  // We do it here (at startup) so the system dialog appears once, naturally,
+  // before the user needs to wonder why alarms aren't firing.
+  await NotificationService.instance.requestPermissions();
 
   runApp(
     ChangeNotifierProvider(
@@ -57,7 +63,7 @@ class DuaaSkyApp extends StatelessWidget {
         useMaterial3: true,
         scaffoldBackgroundColor: const Color(0xFF060C18),
         sliderTheme: const SliderThemeData(
-          thumbColor: Color(0xFF4A7FD4),
+          thumbColor:   Color(0xFF4A7FD4),
           overlayColor: Color(0x334A7FD4),
         ),
         dialogTheme: const DialogThemeData(
