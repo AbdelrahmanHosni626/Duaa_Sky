@@ -15,16 +15,13 @@ import 'package:timezone/data/latest_all.dart' as tz_data;
 import 'package:timezone/timezone.dart' as tz;
 
 // ── Notification IDs ─────────────────────────────────────────────────────────
-// Using fixed IDs means re-scheduling always replaces the previous alarm —
-// the user never ends up with duplicate notifications.
-const int _kPreFajrNotifId = 100; // "10 minutes to Fajr"
-const int _kFajrNotifId    = 101; // "Fajr Adhan"
+const int _kPreFajrNotifId = 100;
+const int _kFajrNotifId    = 101;
 
 // ── Android notification channel ─────────────────────────────────────────────
 const String _kChannelId   = 'fajr_prayer_channel';
 const String _kChannelName = 'Fajr Prayer Reminders';
-const String _kChannelDesc =
-    'Reminds you before Fajr so you have time to make Dua';
+const String _kChannelDesc = 'Reminds you before Fajr so you have time to make Dua';
 
 class NotificationService {
   NotificationService._();
@@ -42,6 +39,7 @@ class NotificationService {
     // 1. Load timezone database and set local timezone.
     tz_data.initializeTimeZones();
     String rawTz = FlutterTimezone.getLocalTimezone().toString();
+    print('[TZ] Raw timezone from flutter_timezone: "$rawTz"');
 
     // Some Android OEMs (e.g. OPPO/Realme) return the full platform string
     // "TimezoneInfo(Africa/Cairo, (locale: en_EG, name: Eastern European Standard Time))"
@@ -50,22 +48,39 @@ class NotificationService {
     if (rawTz.startsWith('TimezoneInfo(')) {
       // Grab the text between the opening parenthesis and the first comma.
       rawTz = rawTz.substring('TimezoneInfo('.length).split(',').first.trim();
+      print('[TZ] Extracted IANA name from OEM wrapper: "$rawTz"');
     }
 
     // Guard against any other unrecognised format — fall back to UTC rather
     // than crashing the app entirely.
     try {
       tz.setLocalLocation(tz.getLocation(rawTz));
-    } catch (_) {
+      print('[TZ] tz.local set to: ${tz.local.name}');
+    } catch (e) {
+      print('[TZ] WARNING: Could not find timezone "$rawTz" → falling back to UTC. Error: $e');
       tz.setLocalLocation(tz.UTC);
     }
 
-    // 2. Platform-specific initialisation settings.
-    const androidSettings = AndroidInitializationSettings(
-      '@mipmap/ic_launcher', // uses the default app icon as notification icon
-    );
+    // Sanity-check: compare tz.local offset vs the device OS offset.
+    // DateTime.now() always uses the real device timezone regardless of tz.local.
+    final deviceOffsetMs = DateTime.now().timeZoneOffset.inMilliseconds;
+    final tzLocalOffsetMs = tz.local.currentTimeZone.offset;
+    print('[TZ] Device OS timezone offset (ms):  $deviceOffsetMs  '
+        '(${deviceOffsetMs ~/ 3600000}h ${(deviceOffsetMs % 3600000) ~/ 60000}m)');
+    print('[TZ] tz.local timezone offset (ms):   $tzLocalOffsetMs  '
+        '(${tzLocalOffsetMs ~/ 3600000}h ${(tzLocalOffsetMs % 3600000) ~/ 60000}m)');
+
+    if (deviceOffsetMs != tzLocalOffsetMs) {
+      print('[TZ] ⚠️  OFFSET MISMATCH — tz.local does not match device OS. '
+          'Will use device-native DateTime epoch to ensure correct scheduling.');
+    } else {
+      print('[TZ] ✅ Offsets match — tz.local is correct.');
+    }
+
+    // ── 2. Plugin initialisation ─────────────────────────────────────────────
+    const androidSettings = AndroidInitializationSettings('@mipmap/ic_launcher');
     const darwinSettings = DarwinInitializationSettings(
-      requestAlertPermission: false, // we ask manually at the right moment
+      requestAlertPermission: false,
       requestBadgePermission: false,
       requestSoundPermission: false,
     );
@@ -76,28 +91,20 @@ class NotificationService {
         iOS: darwinSettings,
         macOS: darwinSettings,
       ),
-
     );
 
     _initialised = true;
+    print('[NotifService] Initialised successfully.');
   }
 
   // ── Permission helpers ────────────────────────────────────────────────────
 
-  /// Request POST_NOTIFICATIONS (Android 13+) and exact-alarm permission.
-  /// Returns true if notifications are enabled after the request.
   Future<bool> requestPermissions() async {
     if (Platform.isAndroid) {
-      // POST_NOTIFICATIONS — needed on Android 13+.
       final status = await Permission.notification.request();
       if (status.isDenied || status.isPermanentlyDenied) return false;
-
-      // Exact alarms — needed on Android 12+ for scheduled notifications.
-      // Requesting this opens the system settings screen; we just check here.
       final exactAlarm = await Permission.scheduleExactAlarm.status;
-      if (exactAlarm.isDenied) {
-        await Permission.scheduleExactAlarm.request();
-      }
+      if (exactAlarm.isDenied) await Permission.scheduleExactAlarm.request();
     } else if (Platform.isIOS) {
       final result = await _plugin
           .resolvePlatformSpecificImplementation<
@@ -108,159 +115,169 @@ class NotificationService {
     return true;
   }
 
-  /// Returns true if the user has granted notification permission.
   Future<bool> hasPermission() async {
-    if (Platform.isAndroid) {
-      return Permission.notification.isGranted;
-    } else if (Platform.isIOS) {
-      final settings = await _plugin
+    if (Platform.isAndroid) return Permission.notification.isGranted;
+    if (Platform.isIOS) {
+      final s = await _plugin
           .resolvePlatformSpecificImplementation<
           IOSFlutterLocalNotificationsPlugin>()
           ?.checkPermissions();
-      return settings?.isEnabled ?? false;
+      return s?.isEnabled ?? false;
     }
     return false;
   }
 
   // ── Core scheduling ───────────────────────────────────────────────────────
 
-  /// Parse "HH:mm" from the API, apply "next occurrence" logic, then schedule
-  /// both the pre-Fajr reminder and the Fajr Adhan notification.
-  ///
-  /// Returns a [FajrScheduleResult] describing what was scheduled (or why it
-  /// failed) — the UI can display this to the user.
   Future<FajrScheduleResult> scheduleFajrNotifications({
-    required String fajrTimeString, // e.g. "05:12"
+    required String fajrTimeString,
   }) async {
     if (!_initialised) await init();
 
-    // ── 1. Parse "HH:mm" ───────────────────────────────────────────────────
+    print('\n[Fajr] ════════ scheduleFajrNotifications ════════');
+    print('[Fajr] Input fajr string from API: "$fajrTimeString"');
+
+    // ── 1. Parse "HH:mm" ─────────────────────────────────────────────────────
     final parts = fajrTimeString.split(':');
     if (parts.length != 2) {
-      return FajrScheduleResult.failure(
-          'Invalid Fajr time format: "$fajrTimeString"');
+      return FajrScheduleResult.failure('Invalid Fajr time format: "$fajrTimeString"');
     }
-
     final hour   = int.tryParse(parts[0]);
     final minute = int.tryParse(parts[1]);
     if (hour == null || minute == null) {
-      return FajrScheduleResult.failure(
-          'Could not parse Fajr time: "$fajrTimeString"');
+      return FajrScheduleResult.failure('Could not parse Fajr time: "$fajrTimeString"');
     }
+    print('[Fajr] Parsed → hour=$hour, minute=$minute');
 
-    // ── 2. Build today's Fajr DateTime in the device's local timezone ──────
-    final now   = tz.TZDateTime.now(tz.local);
-    var fajrDT  = tz.TZDateTime(
-      tz.local,
-      now.year, now.month, now.day,
+    // ── 2. Anchor on device-native local DateTime ─────────────────────────────
+    //
+    // KEY FIX: Dart's DateTime.now() ALWAYS reflects the device OS timezone,
+    // regardless of what tz.local thinks. We use it to build our target
+    // local time, then take its .millisecondsSinceEpoch (which is a true UTC
+    // epoch value) and hand that to TZDateTime.fromMillisecondsSinceEpoch.
+    // This means the alarm fires at the correct UTC instant no matter what
+    // tz.local contains — completely sidestepping the OEM offset mismatch.
+    //
+    final nowDevice = DateTime.now(); // ← always correct local device time
+    print('[Fajr] Device now (local):  $nowDevice');
+    print('[Fajr] Device now (UTC):    ${nowDevice.toUtc()}');
+    print('[Fajr] Device timezone:     ${nowDevice.timeZoneName}  '
+        'offset=${nowDevice.timeZoneOffset}');
+
+    // Build Fajr as a device-local DateTime for today.
+    var fajrLocal = DateTime(
+      nowDevice.year, nowDevice.month, nowDevice.day,
       hour, minute,
     );
+    print('[Fajr] Fajr local (today):  $fajrLocal');
+    print('[Fajr] Fajr UTC (today):    ${fajrLocal.toUtc()}');
 
-    // ── 3. "Next occurrence" check ─────────────────────────────────────────
-    // If Fajr has already passed today (e.g. it's 10 AM and Fajr was 05:12),
-    // schedule for TOMORROW so the alarm always fires in the future.
-    if (fajrDT.isBefore(now)) {
-      fajrDT = fajrDT.add(const Duration(days: 1));
+    // ── 3. "Next occurrence" check ────────────────────────────────────────────
+    if (fajrLocal.isBefore(nowDevice)) {
+      fajrLocal = fajrLocal.add(const Duration(days: 1));
+      print('[Fajr] Fajr already passed today → scheduling for tomorrow.');
+    } else {
+      print('[Fajr] Fajr is still ahead today → scheduling for today.');
     }
+    print('[Fajr] Final Fajr local:  $fajrLocal');
+    print('[Fajr] Final Fajr UTC:    ${fajrLocal.toUtc()}');
 
-    final preFajrDT = fajrDT.subtract(const Duration(minutes: 10));
+    // ── 4. Convert to TZDateTime using the correct UTC epoch ─────────────────
+    // fajrLocal.millisecondsSinceEpoch is already the true UTC epoch for the
+    // local time, so the TZDateTime will fire at exactly the right moment.
+    final fajrTZ = tz.TZDateTime.fromMillisecondsSinceEpoch(
+      tz.local,
+      fajrLocal.millisecondsSinceEpoch,
+    );
+    final preFajrLocal = fajrLocal.subtract(const Duration(minutes: 10));
+    final preFajrTZ = tz.TZDateTime.fromMillisecondsSinceEpoch(
+      tz.local,
+      preFajrLocal.millisecondsSinceEpoch,
+    );
 
-    // ── 4. Cancel any existing Fajr notifications ──────────────────────────
+    print('[Fajr] TZDateTime for Fajr:       $fajrTZ  (tz.local=${tz.local.name})');
+    print('[Fajr] TZDateTime for pre-Fajr:   $preFajrTZ');
+    print('[Fajr] Epoch ms for Fajr:         ${fajrLocal.millisecondsSinceEpoch}');
+    print('[Fajr] Epoch ms for pre-Fajr:     ${preFajrLocal.millisecondsSinceEpoch}');
+
+    // ── 5. Cancel existing notifications ──────────────────────────────────────
     await _plugin.cancel(id: _kPreFajrNotifId);
     await _plugin.cancel(id: _kFajrNotifId);
+    print('[Fajr] Cancelled previous notifications (IDs $_kPreFajrNotifId, $_kFajrNotifId).');
 
-    // ── 5. Schedule Notification A — 10 min before Fajr ───────────────────
-    // Only schedule the pre-alarm if it's still in the future after adding 1 day.
-    if (preFajrDT.isAfter(now)) {
+    final nowTZ = tz.TZDateTime.now(tz.local);
+
+    // ── 6. Schedule Notification A — 10 min before Fajr ──────────────────────
+    if (preFajrTZ.isAfter(nowTZ)) {
       await _plugin.zonedSchedule(
         id: _kPreFajrNotifId,
-        scheduledDate: preFajrDT,
-        notificationDetails: _buildNotifDetails(
-          channelId:   _kChannelId,
-          channelName: _kChannelName,
-          channelDesc: _kChannelDesc,
-        ),
         title: '🌙 10 Minutes to Fajr',
         body: 'Prepare for prayer & open your Duaa list.',
+        scheduledDate: preFajrTZ,
+        notificationDetails: _buildNotifDetails(),
         androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
       );
+      print('[Fajr] ✅ Scheduled pre-Fajr notification at: $preFajrTZ');
+    } else {
+      print('[Fajr] ⏭  Pre-Fajr time already passed — skipping pre-alarm.');
     }
 
-    // ── 6. Schedule Notification B — at Fajr Adhan time ───────────────────
+    // ── 7. Schedule Notification B — at Fajr Adhan ───────────────────────────
     await _plugin.zonedSchedule(
       id: _kFajrNotifId,
       title: '☪️ Fajr Adhan',
-      body: 'Perfect time for Duaa. 20 minutes until Iqamah.',
-      scheduledDate: fajrDT,
-      notificationDetails: _buildNotifDetails(
-        channelId:   _kChannelId,
-        channelName: _kChannelName,
-        channelDesc: _kChannelDesc,
-      ),
+      body: 'Perfect time for Dua. 20 minutes until Iqamah.',
+      scheduledDate: fajrTZ,
+      notificationDetails: _buildNotifDetails(),
       androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
     );
+    print('[Fajr] ✅ Scheduled Fajr Adhan notification at: $fajrTZ');
+    print('[Fajr] ════════════════════════════════════════════\n');
 
+    final isTomorrow = fajrLocal.day != nowDevice.day;
     return FajrScheduleResult.success(
       fajrTime:    fajrTimeString,
-      scheduledAt: fajrDT,
-      isTomorrow:  fajrDT.day != now.day,
+      scheduledAt: fajrLocal,
+      isTomorrow:  isTomorrow,
     );
   }
 
-  /// Cancel both Fajr notifications (e.g. user disables the feature).
+  /// Cancel both Fajr notifications.
   Future<void> cancelFajrNotifications() async {
     await _plugin.cancel(id: _kPreFajrNotifId);
     await _plugin.cancel(id: _kFajrNotifId);
+    print('[Fajr] Cancelled all Fajr notifications.');
   }
 
   // ── Internal helpers ──────────────────────────────────────────────────────
 
-  NotificationDetails _buildNotifDetails({
-    required String channelId,
-    required String channelName,
-    required String channelDesc,
-  }) {
+  NotificationDetails _buildNotifDetails() {
     final android = AndroidNotificationDetails(
-      channelId,
-      channelName,
-      channelDescription: channelDesc,
-      importance: Importance.max,
-      priority:   Priority.high,
-      // Plays the device's default notification sound.
-      playSound: true,
-      enableVibration: true,
-      // Show a full-screen intent (heads-up) even when the screen is off.
-      fullScreenIntent: true,
-      category: AndroidNotificationCategory.alarm,
-      visibility: NotificationVisibility.public,
-      styleInformation: const BigTextStyleInformation(''),
+      _kChannelId, _kChannelName,
+      channelDescription: _kChannelDesc,
+      importance:         Importance.max,
+      priority:           Priority.high,
+      playSound:          true,
+      enableVibration:    true,
+      fullScreenIntent:   true,
+      category:           AndroidNotificationCategory.alarm,
+      visibility:         NotificationVisibility.public,
+      styleInformation:   const BigTextStyleInformation(''),
     );
-
     const ios = DarwinNotificationDetails(
-      presentAlert: true,
-      presentBadge: true,
-      presentSound: true,
+      presentAlert: true, presentBadge: true, presentSound: true,
     );
-
     return NotificationDetails(android: android, iOS: ios);
   }
 }
 
 // ── Result object ─────────────────────────────────────────────────────────────
 
-/// Returned by [scheduleFajrNotifications] so the UI knows what happened.
 class FajrScheduleResult {
   final bool success;
   final String? error;
-
-  /// The raw "HH:mm" string from the API.
   final String? fajrTime;
-
-  /// The exact DateTime that was scheduled (in local timezone).
   final DateTime? scheduledAt;
-
-  /// True when Fajr was in the past today, so the notification was pushed to
-  /// tomorrow.
   final bool isTomorrow;
 
   const FajrScheduleResult._({
@@ -275,18 +292,14 @@ class FajrScheduleResult {
     required String fajrTime,
     required DateTime scheduledAt,
     bool isTomorrow = false,
-  }) =>
-      FajrScheduleResult._(
-        success:     true,
-        fajrTime:    fajrTime,
-        scheduledAt: scheduledAt,
-        isTomorrow:  isTomorrow,
-      );
+  }) => FajrScheduleResult._(
+    success: true, fajrTime: fajrTime,
+    scheduledAt: scheduledAt, isTomorrow: isTomorrow,
+  );
 
   factory FajrScheduleResult.failure(String message) =>
       FajrScheduleResult._(success: false, error: message);
 
-  /// Human-readable summary for the UI banner.
   String get displayMessage {
     if (!success) return 'Could not schedule: ${error ?? "Unknown error"}';
     final when = isTomorrow ? 'tomorrow' : 'today';
